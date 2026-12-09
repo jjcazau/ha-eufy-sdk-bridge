@@ -41,8 +41,12 @@ Ask what the login needs right now.
 // →
 { "id": 1, "cmd": "auth.status" }
 // ←
-{ "id": 1, "ok": true, "auth": { "state": "ok" } }
+{ "id": 1, "ok": true, "auth": { "state": "ok" }, "bridgeId": "3f2a…" }
 ```
+
+`bridgeId` is this bridge install's stable id (a UUID kept in the data dir beside the session file). It is
+the same whatever address the bridge is reached at, so a host can tell the same bridge added twice (e.g.
+discovered at `172.30.32.1` and added by LAN IP) from two bridges. `hello` and `/healthz` carry it too.
 
 `auth` is one of:
 
@@ -104,7 +108,8 @@ Every device the account exposes. _(Requires `auth.state == "ok"`.)_
       "codec": "camera",
       "capabilities": ["video","snapshot","motion","camera","rtsp","battery","light","ptz","audio","info"],
       "state": { "battery": 74, "motion": false, "light": true, "statusLed": true },
-      "stream": "/stream/EXAMPLE-CAM-0001"
+      "stream": "/stream/EXAMPLE-CAM-0001",
+      "power": "wired"
     },
     { "sn": "EXAMPLE-SENSOR-0002", "name": "Entry Sensor", "model": "T8900",
       "modelName": "Entry Sensor", "codec": "sensor",
@@ -118,10 +123,47 @@ Every device the account exposes. _(Requires `auth.state == "ok"`.)_
 - `model` is the T-code (e.g. `T8410`); `modelName` is the product display name (e.g. `Indoor Cam Pan & Tilt`).
 - `state` is a flat `{ property: value }` map of the device's **current** values; reading it schedules a background refresh, and semantic events (below) push changes between reads.
 - `stream` is present only on devices with live video (cameras/doorbells).
+- `lastScreen` is present on the same devices, on a bridge that serves `GET /last-screen/<sn>` and `screen.take`.
+  A host gates its "last screen" controls on it.
 - `streaming` (cameras/doorbells only) is `true` while a live P2P feed is actually open right now — the
   same signal the `streamState` event carries, so a frontend can seed a "Streaming" sensor from the list.
+- `power` (cameras/doorbells only) is `"battery"` or `"wired"`, decided the way the SDK decides it for its own
+  live-media budget. The `battery` capability alone is not the answer: mains-only models (the T8410 above) still
+  carry it.
 - `canReboot` is `true` on HomeBase/station devices, which accept `device.reboot`.
 - A device that failed to resolve appears as `{ "sn": "…", "error": "…" }`.
+
+#### Decoded readings (additive, schema 1)
+
+Each summary also includes `decodedState`, grouped by the SDK capability accessor and then its read
+accessor. These are the values of the getters named by `dev.describe().details[].reads`, not another
+decoder or a replacement for raw `state`. For example, a camera can report:
+
+```json
+{
+  "state": { "recordingQuality": { "cur_mode": 0, "mode_0": { "quality": 2 } } },
+  "decodedState": { "camera": { "recordingQuality": 2 } }
+}
+```
+
+`device.properties` supplies `decodedProperties` metadata (below); snapshots do not repeat it. Join by capability
+`accessor` and read `accessor`; `read.property` is the SDK's flat raw-property name. Keeping both
+namespaces avoids discarding a read when multiple capabilities use the same property name.
+
+An installed read without a usable value is `null`. A read absent from the SDK manifest is omitted;
+that means the current bound surface does not expose it, not proof the hardware cannot support it.
+Values are strings, booleans or finite numbers; `false`, `0` and the empty string are retained.
+If a getter throws or returns a non-scalar, that entry is `null` and `decodedErrors` contains
+`{ capability, accessor, error }`, where `error` is `read_failed` or `non_scalar`. Exception text and
+payloads are not included. `decodedErrors` is absent on a clean read.
+
+Snapshot reads retain the SDK's normal stale-read background refresh policy; these fields do not
+promise a synchronous device confirmation or a no-refresh read. No decoded event stream is added,
+and existing event payloads are unchanged. A consumer opting into these fields must refresh its
+snapshot as appropriate; it must not overwrite decoded values with raw property payloads.
+
+Older clients can ignore the new fields and continue using `state` and `properties`. This addition
+does not by itself change Home Assistant entities or fix their displayed values.
 
 ### `device.state`
 
@@ -160,6 +202,25 @@ Map an entry to an entity: `writable` + `bool` → **switch**, `enum` → **sele
 `number` → **number** (`unit`/`kind` for display), everything else → **sensor**. Pair with the live value
 from `state` (same `name`).
 
+`reported` (eufy-sdk 0.5+) says whether the device has reported that property yet. `false` means it never
+has, so a read-only one would show no value; a host can keep it out of view (the integration creates it
+disabled). It flips to `true` on the poll that first carries the value. Absent on an older SDK.
+
+The response also includes `decodedProperties: { bound, details }`. Each detail retains the SDK's
+`capability`, `accessor` and `reads` descriptors without re-deriving types or enum labels. `bound: false`
+and empty `details` distinguish an unbound model from a bound surface with no reads. Cache this
+metadata between polls, and re-fetch after reconnecting or when the model, capabilities, or exposed
+`decodedState` accessor keys change. Evidence can install new reads during a session. Values and
+metadata are separate requests, not an atomic pair; discard metadata from a previous connection and
+leave unmatched reads unknown until refreshed. Changing scalar values does not require a new manifest.
+
+For example, the camera descriptor for recording quality has `accessor: "recordingQuality"`,
+`property: "recordingQuality"`, `type: "string"`, `kind: "enum"`, `values: [1, 2, 3]` and the SDK's
+`labels` map. **`type` describes SDK storage**, while `kind`, `values` and `labels` describe the decoded
+reading. Do not infer the decoded value's type from storage alone. `writable` describes the setter
+installed beside the read; this addition does not introduce a new write route or change write
+validation. The original flat `properties` array and its pairing with raw `state` remain unchanged.
+
 ### `device.set`
 
 Write a property (maps to the SDK's `setProperty`). The valid `name`s are the writable properties a
@@ -178,19 +239,33 @@ device's capabilities expose (e.g. `statusLed`, `nightVision`, guard-mode `mode`
 
 Invoke a capability **action** — a typed method that is not a scalar property, so `device.set` cannot
 reach it. `{ sn, action, args? }`, where `args` is the positional argument list. Only methods a
-capability surface exposes are reachable; today those surfaces are `smart_light`, `camera`, `lock` and
-`siren`. _(Requires auth.)_
+capability surface exposes are reachable; today those surfaces are `smart_light`, `camera`, `lock`,
+`siren` and `ptz`. _(Requires auth.)_
+
+A **dotted** `action` walks a sub-API namespace: every segment before the last one hands back a
+namespace without acting (so it takes no arguments), and only the final segment receives `args`.
+`preset.goto` is therefore `dev.ptz().preset().goto(id)`.
 
 ```jsonc
-// sound the alarm for 10 s — a HomeBase, or a camera attached to one
-{ "id": 9, "cmd": "device.action", "sn": "EXAMPLE-CAM-0001", "action": "trigger", "args": [10] }
+// one pan-tilt step — the four verbs are `left` / `right` / `up` / `down`, all no-arg →
+{ "id": 7, "cmd": "device.action", "sn": "EXAMPLE-CAM-0001", "action": "left" }
 // ←
-{ "id": 9, "ok": true, "result": null }
-// stop it before the duration runs out
+{ "id": 7, "ok": true, "result": null }
+// move to stored preset 3 →
+{ "id": 8, "cmd": "device.action", "sn": "EXAMPLE-CAM-0001", "action": "preset.goto", "args": [3] }
+// sound the alarm for 10 s — a HomeBase, or a camera attached to one →
+{ "id": 9, "cmd": "device.action", "sn": "EXAMPLE-CAM-0001", "action": "trigger", "args": [10] }
+// stop it before the duration runs out →
 { "id": 10, "cmd": "device.action", "sn": "EXAMPLE-CAM-0001", "action": "stop" }
 // no surface on this device carries the verb →
-{ "id": 11, "ok": false, "error": "no action 'trigger' on EXAMPLE-CAM-0002" }
+{ "id": 11, "ok": false, "error": "no action 'calibrate' on EXAMPLE-CAM-0002" }
 ```
+
+PTZ movement is **fire-and-forget**: P2P sends no acknowledgement, so `ok: true` means the frame left
+for the camera, not that it finished moving. Where the camera ended up arrives separately as a
+`ptzNotify` event. The preset write verbs are fire-and-forget the same way, and referencing an **empty
+slot is a silent no-op** — `goto`/`save`/`delete` on an unpopulated id do nothing and report no error.
+Only cameras whose `capabilities` include `ptz` carry these verbs.
 
 The siren verbs install only where the SDK has evidence for a wire: a HomeBase reporting hub-alarm
 params, a camera attached to one that reports the EAS slot, or a standalone siren (`stop` only, plus
@@ -225,6 +300,19 @@ the crop. _(Requires auth.)_
 // ←  { "id": 8, "ok": true, "changed": true }   // changed=false when no newer image is available yet
 ```
 
+### `screen.take`
+
+Take a **fresh still from the camera now** and keep it as its **last screen** (`GET /last-screen/<sn>`,
+`/snapshot?mode=screen`), then broadcast `lastScreenUpdated`. Backs a manual "Take Screenshot" control.
+A battery camera is woken for it (10-20 s), so give the call a long timeout. The bridge never calls this
+on a timer; besides this command, only watching the camera live updates the last screen. On failure
+(no picture, not a camera) the previous last screen is kept and nothing is broadcast. _(Requires auth.)_
+
+```jsonc
+// →  { "id": 9, "cmd": "screen.take", "sn": "EXAMPLE-CAM-0001" }
+// ←  { "id": 9, "ok": true, "bytes": 48213 }
+```
+
 ### `config.get` / `config.set`
 
 Read or change the **cloud poll interval** (`pollMs`, milliseconds) at runtime — how often the bridge
@@ -247,7 +335,11 @@ values on the order of minutes, so intervals below ~1 min mostly add load withou
 ### `stream.start`
 
 Returns the URLs for a camera's live video. **Does not open the camera** — connecting to the URL is
-what starts it; disconnecting stops it. _(Requires auth.)_
+what starts it; disconnecting stops it. _(Requires auth.)_ The host is `BRIDGE_SELF_HOST` and the RTSP
+port is `GO2RTC_RTSP_PORT` (default `8554`), the port the bundled go2rtc listens on.
+
+An optional integer `view` selects an SDK-advertised optical view. An unsupported view or a value of
+another type is refused. Omission retains the existing primary source and URLs. Selection opens no media.
 
 ```jsonc
 // →
@@ -327,7 +419,7 @@ Complete a pending Solix 2FA (only when `state == "2fa"`). The code is never log
 | `ready` | `{ schemaVersion }`                     | login complete + devices/go2rtc up |
 
 ```json
-{ "event": "hello", "schemaVersion": 1, "auth": { "state": "ok" } }
+{ "event": "hello", "schemaVersion": 1, "bridgeId": "3f2a…", "auth": { "state": "ok" } }
 { "event": "auth", "state": "require_2fa", "method": "email" }
 { "event": "ready", "schemaVersion": 1 }
 ```
@@ -336,14 +428,23 @@ Complete a pending Solix 2FA (only when `state == "2fa"`). The code is never log
 
 Each carries the SDK's event payload (typically `deviceSn` / `stationSn` plus event-specific fields).
 
+`propertyChanged` carries `deviceSn`, `property`, and, when available, the new `value`.
+If `value` is absent, consumers should re-read state rather than inventing a value.
+
+`armingModeChanged` carries `deviceSn` and, when the station's mode can be read, `mode`: the guard mode it
+switched to, as the wire integer `device.state` reports for `armingMode` (`0` away, `1` home, `63` disarmed,
+…). The SDK's own event has no value; the bridge reads it back from the device. If `mode` is absent, re-read
+state.
+
 ```json
 { "event": "motion", "deviceSn": "EXAMPLE-CAM…", "stationSn": "EXAMPLE-HB…" }
 { "event": "contactState", "deviceSn": "EXAMPLE-SENSOR…", "open": true }
 { "event": "batteryLevel", "deviceSn": "EXAMPLE-CAM…", "to": "74" }
 { "event": "doorbellPress", "deviceSn": "EXAMPLE-DOORBELL…" }
+{ "event": "armingModeChanged", "deviceSn": "EXAMPLE-HB…", "mode": 63 }
 ```
 
-Full set: `motion`, `personDetected`, `strangerDetected`, `doorbellPress`, `petDetection`,
+Full set: `propertyChanged`, `motion`, `personDetected`, `strangerDetected`, `doorbellPress`, `petDetection`,
 `packageDelivered`, `packageTaken`, `packageStranded`, `soundDetected`, `cryingDetected`,
 `vehicleDetected`, `dogDetected`, `armingModeChanged`, `alarm`, `lockState`, `contactState`,
 `batteryLevel`, `batteryAlert`, `ptzNotify`, `smartLightState`.
@@ -375,29 +476,165 @@ Fired when a camera's live P2P feed opens (`active: true`) or is torn down / idl
 
 ## Sibling HTTP endpoints
 
-| method + path        | returns                                                                                           |
-| -------------------- | ------------------------------------------------------------------------------------------------- |
-| `GET /healthz`       | `{ ok, schemaVersion, auth: { state }, streaming: [sn,…] }` — always available (even before auth) |
-| `GET /snapshot/<sn>` | a JPEG still (`image/jpeg`). _Requires auth._                                                     |
-| `GET /stream/<sn>`   | live Annex-B H.264/H.265 (`video/H264`) — go2rtc's video source. _Requires auth._                 |
-| `GET /audio/<sn>`    | live signed 16-bit LE PCM, 16 kHz mono — go2rtc's incoming-audio source. _Requires auth._         |
+### Optical views
 
-The generated go2rtc config exposes two names for a speaker-capable camera:
+Camera summaries in `devices.list` and `device.state` additionally carry `views`, derived from the
+bound SDK camera's `views()` inventory. An SDK without that inventory exposes only the primary view.
+The bridge does not infer views from camera models, lens names or station topology. For example:
 
-- `<sn>` — view-only video + incoming camera audio. Opening this stream never starts talkback.
-- `<sn>_2way` — audio-only WebRTC backchannel. go2rtc writes PCMA microphone audio to a worker that
-  converts it to AAC-LC 16 kHz mono / 32 kbps and feeds the SDK's `cam.talkback()`.
+```json
+{
+  "sn": "EXAMPLE-CAM-0001",
+  "stream": "/stream/EXAMPLE-CAM-0001",
+  "views": [
+    {
+      "view": 0,
+      "id": "EXAMPLE-CAM-0001",
+      "stream": "/stream/EXAMPLE-CAM-0001",
+      "snapshot": "/snapshot/EXAMPLE-CAM-0001"
+    },
+    {
+      "view": 1,
+      "id": "EXAMPLE-CAM-0001_view_1",
+      "stream": "/stream/EXAMPLE-CAM-0001?view=1",
+      "snapshot": "/snapshot/EXAMPLE-CAM-0001?view=1"
+    }
+  ]
+}
+```
 
-The talkback worker deliberately waits for the first microphone byte before hydrating the shared Eufy
-session or opening `cam.talkback()`. Metadata/capability probes therefore do not occupy the speaker path.
-It uses `autoRealtime: false`, matching the bridge's stream clients, so it does not create another push
-registration or steal realtime events from the control client.
+`id` names the generated go2rtc source, also used as the RTSP path. View 0 keeps the camera serial and
+the existing endpoints. Additional sources use `<sn>_view_<view>`; the HTTP stream and snapshot paths
+select that view with `?view=<view>`. HTTP accepts one canonical non-negative safe integer selector,
+answers 400 for malformed/repeated selectors, and 404 for views the current SDK does not advertise.
+Each stream forwards its selection to `camera.openReadable()` and releases only its own consumer.
+The existing `streaming` summary, `streamState` events and battery-idle policy remain per physical device.
+
+Snapshots combine `view` with the existing `mode` policy, for example `?view=1&mode=stored`. Secondary
+views use their own persisted live picture and never fall back to an unselected event thumbnail or
+another view's still. With no image for that view, the endpoint returns 404. A successful secondary live
+snapshot is retained for later stored-mode reads; a running stream also retains its selected picture.
+`mode=live` retains its existing same-view fallback behavior. Event images and clips remain per device.
+
+This additive schema-1 extension does not change the SDK dependency pin, transport selection, media
+codec, audio support or concurrency limits. Actual extra views require an SDK route that advertises
+and implements them; registration alone does not establish hardware support for a different topology.
+
+### Endpoint reference
+
+Each advertised optical view also carries `lastScreen`, for example
+`/last-screen/<sn>?view=1`. `screen.take` accepts the same optional integer `view`;
+it captures only that advertised optic and updates its own retained picture.
+`lastScreenUpdated` includes `view` for non-primary optics. Omission still means
+view 0, preserving the existing primary URL, command, cache and event shape.
+The retained endpoint validates secondary views and never wakes the camera or
+substitutes an image from a different optic. Live-view saves announce the selected
+optic too. Event thumbnails remain per physical device.
+
+| method + path           | returns                                                                                                              |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `GET /healthz`          | `{ ok, schemaVersion, bridgeId, auth: { state }, streaming: [sn,…] }` — always available (even before auth)          |
+| `GET /snapshot/<sn>`    | a JPEG still (`image/jpeg`). _Requires auth._                                                                        |
+| `GET /stream/<sn>`      | live Annex-B H.264/H.265 (`application/octet-stream`) — what go2rtc pulls. _Requires auth._                          |
+| `GET /audio/<sn>`       | live ADTS AAC-LC (`audio/aac`); `?view=` selects the same advertised optic as video. No supported audio returns 404. |
+| `GET /clip/<sn>`        | the latest detection's HomeBase 2 recording (`video/mp4`). _Requires auth._                                          |
+| `GET /last-screen/<sn>` | the last picture someone watched live (`image/jpeg`, header `x-saved-at`); 404 until watched once. _Requires auth._  |
+
+**A primed `/stream` has no error status.** With `STREAM_INSTANT_START` on (the default) the bridge answers
+`200` at once for the primary view and sends the last live keyframe while the camera wakes. A failure
+after that point (the camera cannot be reached, it has no live video) can no longer be a status code or
+a JSON error: the bridge ends the connection instead, and go2rtc reconnects. A direct `/stream` consumer
+must treat a connection that ends early as that failure. Set `STREAM_INSTANT_START=0` to get the status
+codes back. A failure backoff (`503`), an idle suspension (`503`) and a secondary `?view=` are never primed,
+so they keep their status codes.
+
+**`/audio` is primed the same way** once the bridge has heard the camera's live audio: it answers `200` at
+once with silence in that audio's format (AAC-LC rate and channel count, from the camera's last live ADTS
+header, kept in the data directory as `last-audio-<sn>.json`), one frame per 1024 samples in real time, until
+the live audio takes over. go2rtc dials a camera's sources in turn, so without this an `/audio` waiting for a
+waking camera's first frame would hold every viewer's `DESCRIBE` past its 5 s deadline. A camera never heard
+here waits for its first frame as before (or answers `404`). If the live audio's format differs from the
+silence, or the camera turns out to send no AAC-LC, the bridge ends the connection: go2rtc reconnects, and the
+next request is primed with the new format, or waits and answers `404`.
+
+The bridge does not infer cloud-poll health from device-event silence; `ok` means the HTTP endpoint answered.
+
+`GET /snapshot/<sn>` uses `SNAPSHOT_LIVE` when no mode is supplied. A request may use `?mode=auto` for
+the automatic battery-capability policy, `?mode=stored` to avoid live acquisition and use retained or
+persisted imagery, or `?mode=live` to attempt live acquisition first while retaining stored/persisted
+fallback behavior. The mode applies only to that request and does not modify `SNAPSHOT_LIVE` or other
+bridge configuration. `mode=live` is an acquisition preference, not a guarantee that the returned
+JPEG came from the live attempt. `?mode=screen` answers with the **last screen** — the last picture
+someone watched live (`GET /last-screen/<sn>`) — even when a later event thumbnail exists, never waking
+the camera; a camera never watched falls back to the newest picture on disk, and 404 when there is none.
+Invalid, empty, or duplicate `mode` parameters return HTTP 400.
+
+**Last screen vs last event.** Two pictures are kept per camera: the last event thumbnail
+(`GET /event-image/<sn>`, refreshed on detections, broadcast as `eventImageUpdated`) and the last screen
+(`GET /last-screen/<sn>`, saved while a `/stream` runs — ~5 s in, every 30 s, and when it ends — broadcast as
+`{ "event": "lastScreenUpdated", "deviceSn": "…" }` after each save). Without a mode `/snapshot` serves
+whichever of the two is newer.
+
+`GET /clip/<sn>` downloads the recording the camera's latest push named, over the station's P2P session
+(the camera is not woken), and muxes it with ffmpeg. It waits until `CLIP_SETTLE_MS` has passed since
+that push, then keeps the clip until the next one. It answers 404 on a camera without stored recordings
+(one attached to a station other than a HomeBase 2 or HomeBase 3), 409 when no push has named a recording
+since the bridge started, and 502 with the SDK's `reason` when the download fails. An H.265 recording is
+muxed with the `hev1` tag.
+
+`GET /recordings/<sn>` lists a HomeBase 3 camera's recordings from the station's own
+`history_record_info` table, newest first:
+`{ "recordings": [{ "name": "20260101120041", "cipherId": 0, "start": "2026-01-01T18:00:41.000Z", "end": "…", "frames": 652, "trigger": 4 }] }`.
+The station answers that table read with the current day's rows only. `name` is the station-local
+`yyyyMMddHHmmss` stamp the recording is stored under; `start` and `end` are UTC; `trigger` is the row's
+`trigger_type` (2 motion, 4 person). `GET /recording/<sn>/<name>.mp4` downloads one recording by name and
+answers it as an mp4. Any recording still on the station can be fetched, not only today's. It answers 400
+for a name that is not a stamp, 404 for one the station no longer holds (`reason: "no-data"`), and 502 with
+the SDK's `reason` when the download fails. `?cipher=<id>` passes the `cipherId` the list gives, which a
+HomeBase 2 needs and a HomeBase 3 ignores.
+
+With `RECORDINGS_DIR` set, the bridge saves every recording a HomeBase 3 lists to that folder as
+`<camera serial>/<YYYYMMDDTHHMMSSZ>.mp4`, named for its UTC start. It reads each station's list every
+`RECORDINGS_POLL_MS` and once more just before the station's midnight, downloads each recording
+`RECORDINGS_SETTLE_MS` after it ends, and skips one already saved. Recordings still to save are kept in
+`.queue.json` in that folder, so a restart or a day change does not drop them. A recording whose download
+fails three times (the station no longer holding it included) is given up on; a failure to write it (a full
+disk, a missing mount) is retried. A recording still unsaved two weeks after it started, past the station's
+retention, leaves the queue. A camera's
+recordings wait while its live view is open. Each file is written under a hidden `.<name>.part` name and
+renamed when complete. With `RECORDINGS_OLD_DIR` set, a saved recording older than `RECORDINGS_OLD_DAYS` is
+copied to that folder at the same path, then removed from `RECORDINGS_DIR`. Nothing moves when one folder is
+inside the other.
+
+go2rtc (bundled) turns `/stream/<sn>` into RTSP / WebRTC / MSE / HLS, so the frontend never speaks the
+raw video protocol.
+
+### Talkback (this fork)
+
+A camera whose speaker accepts audio reports `talkback: true` in its device view. The generated go2rtc
+config then adds a microphone backchannel to that camera's main `<sn>` stream, plus a legacy audio-only
+`<sn>_2way` stream for clients that need a separate call target. go2rtc writes PCMA / 8 kHz microphone
+audio to `src/talkback-worker.mjs`, which waits for the first microphone byte before it does anything, so
+viewing and metadata probes never occupy the speaker. It then POSTs the audio to
+`POST /talkback/<sn>` (accepted from localhost only), where the bridge converts it to AAC-LC 16 kHz mono
+and feeds the SDK's `cam.talkback()` on the camera's shared stream client, so a call never starts a
+second live pull or a second push registration.
 
 ---
 
 ## Not yet exposed
 
-- Capability **action** verbs beyond the surfaces `device.action` routes today (for example PTZ move).
+- Capability **action** verbs beyond the surfaces `device.action` routes today (talkback is served over
+  go2rtc instead — see above).
+- PTZ **zoom** (`zoom`) and the preset **read** verbs (`preset.list` / `preset.image`): both exist on
+  the SDK surface and `device.action` would route them, but zoom needs a second telephoto lens and the
+  read verbs answer over P2P request/reply, so neither is exercised here yet.
+- Raw P2P command ids that the SDK never promotes to a capability member — pan **calibration**
+  (`CMD_INDOOR_PAN_CALIBRATION` 6017 / `CMD_OUTDOOR_PAN_CALIBRATION` 6251) is the notable one.
 - Guard / station security mode (arm home/away/disarm).
 - Per-device event subscription/filtering (events broadcast to all clients).
-- Recording / timelapse.
+- Audio / timelapse.
+
+### Live audio
+
+`/audio/<sn>` joins the shared SDK live source. It serves AAC-LC only; other audio codecs and a video stream without audio receive 404 without arming video backoff. The first supported frame may take up to 20 seconds, so cold-start RTSP timing must be qualified independently of a successful audio-only decode. Audio is not video and never updates the kept picture.

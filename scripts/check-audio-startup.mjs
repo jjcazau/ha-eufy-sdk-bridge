@@ -1,5 +1,5 @@
-// Real go2rtc/FFmpeg regression: a normal Live request must negotiate promptly with real-time PCM,
-// rather than waiting for FFmpeg's default five-second audio analysis before video can start.
+// Real go2rtc/FFmpeg regression: a normal Live request on the generated config must negotiate video and
+// camera audio (upstream's ADTS /audio) promptly, and must not open talkback to do it.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -37,17 +37,35 @@ try {
   ]);
   assert.equal(fixture.status, 0, "could not generate video fixture");
   const video = await readFile(videoPath);
+  // One second of silent AAC-LC 16 kHz mono in ADTS, the format upstream's /audio/<sn> serves.
+  const audioPath = join(dir, "fixture.aac");
+  const audioFixture = spawnSync("ffmpeg", [
+    "-v",
+    "error",
+    "-f",
+    "lavfi",
+    "-i",
+    "anullsrc=r=16000:cl=mono",
+    "-t",
+    "1",
+    "-c:a",
+    "aac",
+    "-f",
+    "adts",
+    audioPath,
+  ]);
+  assert.equal(audioFixture.status, 0, "could not generate audio fixture");
+  const audio = await readFile(audioPath);
   server = http
     .createServer((request, response) => {
-      // Deliver one second of Annex-B video each second and raw PCM at its real-time rate.
-      // Neither media source may buffer seconds of data before the Live SDP can be returned.
+      // Deliver one second of Annex-B video and one second of ADTS audio each second.
       const isAudio = request.url.startsWith("/audio/");
-      const chunk = isAudio ? Buffer.alloc(640) : video;
+      const chunk = isAudio ? audio : video;
       let timer;
       const start = () => {
         response.writeHead(200, { "content-type": "application/octet-stream" });
         response.write(chunk);
-        timer = setInterval(() => response.write(chunk), isAudio ? 20 : 1000);
+        timer = setInterval(() => response.write(chunk), 1000);
       };
       // A fresh SDK client may still be discovering the camera when go2rtc asks for video. Its
       // producer must wait for that first keyframe, rather than replace video with audio-only SDP.
@@ -61,7 +79,7 @@ try {
   await once(server, "listening");
   const config = join(dir, "go2rtc.yaml");
   await writeGo2rtcConfig({ go2rtcConfig: config, selfHost: "127.0.0.1", port: server.address().port }, [
-    { sn: "TEST", stream: "/stream/TEST", audio: { incoming: true, talkback: true } },
+    { sn: "TEST", stream: "/stream/TEST", talkback: true },
   ]);
   const yaml = (await readFile(config, "utf8"))
     .replace(":1984", ":32284")

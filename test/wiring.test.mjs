@@ -18,6 +18,20 @@ import { createHttpHandler } from "../src/http-routes.mjs";
 import { createWsServer } from "../src/ws-server.mjs";
 
 function fakeEufy() {
+  // Mirrors the SDK's `ptz` surface: bare no-arg movement verbs, plus a `preset()` member that
+  // ANSWERS — it hands back the sub-API namespace without acting. Those are the two shapes
+  // `device.action` has to route, so the fake carries both and records what it was asked to do.
+  const ptzCalls = [];
+  const ptzSurface = {
+    left: async () => void ptzCalls.push(["left"]),
+    right: async () => void ptzCalls.push(["right"]),
+    up: async () => void ptzCalls.push(["up"]),
+    down: async () => void ptzCalls.push(["down"]),
+    preset: () => ({
+      goto: async (id) => void ptzCalls.push(["preset.goto", id]),
+      save: async (id) => void ptzCalls.push(["preset.save", id]),
+    }),
+  };
   // Mirrors the SDK's `siren` surface on a verified alarm-output device: `trigger(seconds)` and
   // `stop()`. Both ANSWER nothing — they are fire-and-forget dispatches — so the fake records what it
   // was asked to do, which is what the `device.action` routing test asserts on.
@@ -26,7 +40,25 @@ function fakeEufy() {
     trigger: async (seconds) => void sirenCalls.push(["trigger", seconds]),
     stop: async () => void sirenCalls.push(["stop"]),
   };
+  // Mirrors the SDK's `smartDrop` surface on a standalone SmartDrop: `openLid()`, a fire-and-forget
+  // dispatch, recorded so the routing test can assert on it.
+  const smartDropCalls = [];
+  const smartDropSurface = {
+    openLid: async () => void smartDropCalls.push(["openLid"]),
+  };
   const devices = {
+    DROP1: {
+      describe: () => ({
+        sn: "DROP1",
+        name: "Parcel box",
+        model: "T8790",
+        modelName: "SmartDrop",
+        codec: "camera",
+        capabilities: ["camera", "video", "battery", "smart_drop"],
+      }),
+      getProperties: () => ({ battery: { value: 80 } }),
+      smartDrop: () => smartDropSurface,
+    },
     CAM1: {
       describe: () => ({
         sn: "CAM1",
@@ -37,6 +69,18 @@ function fakeEufy() {
         capabilities: ["camera", "video", "battery"],
       }),
       getProperties: () => ({ battery: { value: 74 }, motion: { value: false } }),
+    },
+    PTCAM1: {
+      describe: () => ({
+        sn: "PTCAM1",
+        name: "Pan cam",
+        model: "T8410",
+        modelName: "Indoor Cam Pan & Tilt",
+        codec: "camera",
+        capabilities: ["camera", "video", "ptz"],
+      }),
+      getProperties: () => ({ battery: { value: 50 } }),
+      ptz: () => ptzSurface,
     },
     SIRENCAM1: {
       describe: () => ({
@@ -63,10 +107,12 @@ function fakeEufy() {
     },
   };
   return {
+    ptzCalls, // what the fake ptz surface was asked to do, for the device.action test
     sirenCalls, // what the fake siren surface was asked to do, for the device.action test
+    smartDropCalls, // what the fake smartDrop surface was asked to do, for the device.action test
     pollIntervalMs: 600000,
     async getDevices() {
-      return [{ sn: "CAM1" }, { sn: "SIRENCAM1" }, { sn: "SENSOR1" }];
+      return [{ sn: "CAM1" }, { sn: "PTCAM1" }, { sn: "SIRENCAM1" }, { sn: "SENSOR1" }];
     },
     async getDevice(sn) {
       const d = devices[sn];
@@ -114,7 +160,7 @@ test("device view: describe shape + camera vs sensor", async () => {
   const list = await ctx.deviceList();
   const cam = list.find((d) => d.sn === "CAM1");
   const sensor = list.find((d) => d.sn === "SENSOR1");
-  assert.equal(list.length, 3);
+  assert.equal(list.length, 4); // CAM1, PTCAM1, SIRENCAM1, SENSOR1
   assert.equal(cam.stream, "/stream/CAM1");
   assert.equal(cam.streaming, false); // nothing piping
   assert.equal(cam.canReboot, false);
@@ -154,8 +200,16 @@ test("ws: auth.status, unknown cmd, and the auth gate", async () => {
   state.flags.ready = true;
   const listed = await wsCall(ctx, { id: 4, cmd: "devices.list" });
   assert.equal(listed[0].ok, true);
-  assert.equal(listed[0].devices.length, 3);
+  assert.equal(listed[0].devices.length, 4);
   assert.deepEqual((await wsCall(ctx, { id: 5, cmd: "config.get" }))[0], { id: 5, ok: true, pollMs: 600000 });
+  httpServer.close();
+});
+
+test("screen.take: refused before auth, like every other device command", async () => {
+  const { ctx, httpServer } = buildCtx();
+  const gated = await wsCall(ctx, { id: 1, cmd: "screen.take", sn: "SIRENCAM1" });
+  assert.equal(gated[0].ok, false);
+  assert.match(gated[0].error, /not authenticated/);
   httpServer.close();
 });
 
@@ -182,6 +236,23 @@ test("device.action: routes siren trigger/stop, and only where the surface exist
   httpServer.close();
 });
 
+test("device.action: routes openLid to a SmartDrop's smartDrop surface, and only there", async () => {
+  const { ctx, state, httpServer } = buildCtx();
+  state.flags.ready = true;
+
+  const opened = await wsCall(ctx, { id: 1, cmd: "device.action", sn: "DROP1", action: "openLid" });
+  assert.equal(opened[0].ok, true);
+  assert.deepEqual(ctx.eufy.smartDropCalls, [["openLid"]]);
+
+  // A camera without the smart_drop capability has no surface carrying the verb, so it fails loudly.
+  const absent = await wsCall(ctx, { id: 2, cmd: "device.action", sn: "CAM1", action: "openLid" });
+  assert.equal(absent[0].ok, false);
+  assert.match(absent[0].error, /no action 'openLid'/);
+  assert.deepEqual(ctx.eufy.smartDropCalls, [["openLid"]]); // unchanged
+
+  httpServer.close();
+});
+
 test("http: /healthz reports ok + auth + empty streaming", async () => {
   const { ctx, httpServer } = buildCtx();
   const handler = createHttpHandler(ctx);
@@ -199,5 +270,67 @@ test("http: /healthz reports ok + auth + empty streaming", async () => {
   assert.deepEqual(out.auth, { state: "pending" });
   assert.deepEqual(out.streaming, []);
   assert.equal(out.streamIdleMs, 300000);
+  assert.equal("lastActivitySec" in out, false);
+  assert.equal("stalled" in out, false);
+  httpServer.close();
+});
+
+test("ws: device.action reaches the ptz surface, bare verbs and dotted preset paths", async () => {
+  const { ctx, state, httpServer } = buildCtx();
+  state.flags.ready = true;
+
+  // A bare verb resolves straight off `dev.ptz()` — one d-pad press, no arguments.
+  const left = await wsCall(ctx, { id: 1, cmd: "device.action", sn: "PTCAM1", action: "left" });
+  assert.equal(left[0].ok, true);
+
+  // A dotted action walks the namespace: `preset()` is called with nothing, `goto` gets the args.
+  const goto = await wsCall(ctx, { id: 2, cmd: "device.action", sn: "PTCAM1", action: "preset.goto", args: [3] });
+  assert.equal(goto[0].ok, true);
+  assert.deepEqual(ctx.eufy.ptzCalls, [["left"], ["preset.goto", 3]]);
+
+  // A verb no surface carries is refused, not thrown: `calibrate` is a raw P2P command id in the
+  // SDK, never promoted to a capability member, so a host asking for it gets a clean error.
+  const bogus = await wsCall(ctx, { id: 3, cmd: "device.action", sn: "PTCAM1", action: "calibrate" });
+  assert.equal(bogus[0].ok, false);
+  assert.match(bogus[0].error, /no action 'calibrate'/);
+
+  // Same for a dotted path whose leaf is missing — walking the namespace must not mask the failure.
+  const badLeaf = await wsCall(ctx, { id: 4, cmd: "device.action", sn: "PTCAM1", action: "preset.nope" });
+  assert.equal(badLeaf[0].ok, false);
+  assert.match(badLeaf[0].error, /no action 'preset.nope'/);
+
+  // A fixed camera exposes no ptz surface at all, so movement is refused there too.
+  const fixed = await wsCall(ctx, { id: 5, cmd: "device.action", sn: "CAM1", action: "left" });
+  assert.equal(fixed[0].ok, false);
+  assert.match(fixed[0].error, /no action 'left'/);
+
+  httpServer.close();
+});
+
+test("ws: device.set holds a mode write for confirmation before sending it, and drops it when the send fails", async () => {
+  const { ctx, state, httpServer } = buildCtx();
+  state.flags.ready = true;
+  const calls = [];
+  ctx.armingConfirm = {
+    sending: (sn, name, value) => calls.push(["sending", sn, name, value]),
+    failed: (sn, name) => calls.push(["failed", sn, name]),
+  };
+  ctx.eufy.setProperty = async (sn, name, value) => {
+    calls.push(["setProperty", sn, name, value]);
+    if (sn === "BAD1") throw new Error("not reachable");
+  };
+
+  const ok = await wsCall(ctx, { id: 1, cmd: "device.set", sn: "ST1", name: "armingMode", value: 1 });
+  assert.equal(ok[0].ok, true);
+  const bad = await wsCall(ctx, { id: 2, cmd: "device.set", sn: "BAD1", name: "armingMode", value: 1 });
+  assert.equal(bad[0].ok, false);
+  assert.deepEqual(calls, [
+    ["sending", "ST1", "armingMode", 1],
+    ["setProperty", "ST1", "armingMode", 1],
+    ["sending", "BAD1", "armingMode", 1],
+    ["setProperty", "BAD1", "armingMode", 1],
+    ["failed", "BAD1", "armingMode"],
+  ]);
+
   httpServer.close();
 });

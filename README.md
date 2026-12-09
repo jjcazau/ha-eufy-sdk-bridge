@@ -4,36 +4,37 @@
 [![node](https://img.shields.io/badge/node-%E2%89%A524-brightgreen?logo=nodedotjs&logoColor=white)](./package.json)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 
-> **Fork with two-way audio:** this fork extends the upstream `mega-yfue/ha-eufy-sdk-bridge` with
-> incoming camera audio and an on-demand go2rtc WebRTC talkback backchannel. The normal camera stream
-> includes a lazy backchannel that opens Eufy talkback only when microphone audio is actually sent.
-> This is intended for Home Assistant doorbell/camera call UIs such as Advanced
-> Camera Card while keeping the upstream HACS integration compatible.
-
-Microphone audio uses its own audio-only WebRTC connection while Live keeps the existing video
-connection. During speaker startup the bridge drains old microphone audio, retaining only the
-newest 20 ms. Wait for the speaker to connect before speaking: audio captured during warmup is
-discarded so it cannot become a persistent conversation delay.
+> **Fork with two-way audio:** this fork tracks upstream `mega-yfue/ha-eufy-sdk-bridge` and adds an
+> on-demand go2rtc WebRTC talkback backchannel. Each speaker-capable camera's normal go2rtc stream gets a
+> lazy backchannel that opens Eufy talkback only when microphone audio is actually sent (plus a legacy
+> `<sn>_2way` audio-only target). Incoming camera audio comes from upstream's `/audio/<sn>`.
+> Wait for the speaker to connect before speaking: audio captured during warmup is discarded so it cannot
+> become a persistent conversation delay. The Home Assistant add-on lives in `eufy_sdk_bridge_talkback/`.
 
 The host-facing daemon: one process that logs into eufy **once** and exposes the
 [`eufy-sdk`](https://github.com/mega-yfue/eufy-sdk) to a frontend — Home Assistant, a web UI,
 anything. Ships as a multi-arch Docker image with [go2rtc](https://github.com/AlexxIT/go2rtc)
-bundled, so live camera video and camera audio are available through go2rtc, with an optional WebRTC microphone backchannel for speaker-capable cameras.
+bundled, so live camera video (with the camera's sound, where it sends AAC-LC) is available as
+RTSP / WebRTC / MSE / HLS with nothing else to install.
 
 ```
-WS    :3000/ws             control, state, events            ← the frontend talks to this
-HTTP  :3000/stream/<sn>    live video (Annex-B)              ← go2rtc pulls this
-HTTP  :3000/audio/<sn>     live camera audio (PCM s16le)     ← go2rtc pulls this
-HTTP  :3000/snapshot/<sn>  a JPEG still
-HTTP  :3000/healthz        which cameras are streaming
-
-go2rtc stream <sn>         video + incoming audio + lazy microphone backchannel
-go2rtc stream <sn>_2way    legacy audio-only microphone target → Eufy speaker
+WS    :3000/ws                     control, state, events     ← the frontend talks to this
+HTTP  :3000/stream/<sn>            live video (Annex-B)       ← go2rtc pulls this
+HTTP  :3000/audio/<sn>             live audio (ADTS AAC)      ← and this, next to the video
+HTTP  :3000/snapshot/<sn>          a JPEG still
+HTTP  :3000/clip/<sn>              the latest detection's recording, as an mp4 (HomeBase 2)
+HTTP  :3000/recordings/<sn>        a camera's recordings today (HomeBase 3)
+HTTP  :3000/recording/<sn>/<name>  one stored recording, as an mp4
+HTTP  :3000/healthz                which cameras are streaming
 ```
 
 Video is deliberately **not** on the WebSocket: the WS hands back a URL, and _connecting to that URL
 is what starts the camera — disconnecting is what stops it_. There is no "stream is running" flag to
 drift out of sync.
+
+Camera summaries advertise SDK-supported optical views and their stream, snapshot and go2rtc source
+identifiers. A secondary optic uses `?view=<view>` on the HTTP endpoints; the primary URLs stay unchanged.
+See [optical views](./docs/ws-protocol.md#optical-views) for selection, older-SDK behavior and per-view stills.
 
 ## Run it
 
@@ -43,27 +44,33 @@ Pull the published image and run it (bundles the SDK + go2rtc):
 docker run -d --name eufy-bridge --network host \
   -e EUFY_EMAIL='you@example.com' -e EUFY_PASSWORD='…' -e EUFY_COUNTRY='GB' \
   -v /opt/eufy-bridge-data:/app/data \
-  ghcr.io/jjcazau/ha-eufy-sdk-bridge:latest
+  ghcr.io/mega-yfue/ha-eufy-sdk-bridge:latest
 ```
 
 or with Compose (`cp .env.example .env` first): `docker compose up -d`.
 
+> **Password with `#`, `$`, spaces or quotes?** Wrap it in single quotes in `.env`
+> (`EUFY_PASSWORD='pa#ss$word'`). Unquoted, Compose treats ` #` as the start of a comment and expands
+> `$NAME`. Double quotes still expand `$`. Either way the bridge gets a different password and the
+> login is rejected. Inside single quotes, write a literal `'` as `\'`.
+
 **Full deploy guide (alongside Home Assistant, config reference, first-run 2FA/captcha):**
-[docs/docker-compose.md](./docs/docker-compose.md) · **WS protocol:** [docs/ws-protocol.md](./docs/ws-protocol.md)
+[docs/docker-compose.md](./docs/docker-compose.md) · **WS protocol:** [docs/ws-protocol.md](./docs/ws-protocol.md) ·
+**Troubleshooting:** [docs/troubleshooting.md](./docs/troubleshooting.md)
 
 ## Where it fits
 
-| Repo                                                                  | Role                                            |
-| --------------------------------------------------------------------- | ----------------------------------------------- |
-| [`eufy-sdk`](https://github.com/mega-yfue/eufy-sdk)                   | the HA-agnostic library                         |
-| **`jjcazau/ha-eufy-sdk-bridge`**                                      | **this fork** — upstream bridge + two-way audio |
-| [`ha-eufy-sdk-addon`](https://github.com/mega-yfue/ha-eufy-sdk-addon) | Home Assistant add-on wrapper                   |
-| [`ha-eufy-sdk`](https://github.com/mega-yfue/ha-eufy-sdk)             | the HACS integration (front door)               |
+| Repo                                                                  | Role                                          |
+| --------------------------------------------------------------------- | --------------------------------------------- |
+| [`eufy-sdk`](https://github.com/mega-yfue/eufy-sdk)                   | the HA-agnostic library                       |
+| **`ha-eufy-sdk-bridge`**                                              | **this** — WS + HTTP + go2rtc daemon (Docker) |
+| [`ha-eufy-sdk-addon`](https://github.com/mega-yfue/ha-eufy-sdk-addon) | Home Assistant add-on wrapper                 |
+| [`ha-eufy-sdk`](https://github.com/mega-yfue/ha-eufy-sdk)             | the HACS integration (front door)             |
 
-> Fork status: upstream bridge features plus go2rtc incoming audio and lazy talkback backchannel.
-> Speaker/microphone support is discovered per device; normal viewing does not open talkback. **Optional Anker Solix** support (power stations / smart meter / Solarbank, a separate account)
+> Status: working — WS control + auth-over-WS (2FA/captcha), device listing, snapshots, and go2rtc
+> streaming. **Optional Anker Solix** support (power stations / smart meter / Solarbank, a separate account)
 > via `SOLIX_EMAIL` / `SOLIX_PASSWORD` — see [docs/ws-protocol.md](./docs/ws-protocol.md) (`solix.*`).
-> Published image: `ghcr.io/jjcazau/ha-eufy-sdk-bridge` (multi-arch: `amd64` · `arm64`).
+> Published image: `ghcr.io/mega-yfue/ha-eufy-sdk-bridge` (multi-arch: `amd64` · `arm64`).
 > **Publishing a GitHub Release** builds and pushes the versioned + `:latest` tags
 > automatically ([`.github/workflows/publish-ghcr.yml`](./.github/workflows/publish-ghcr.yml)); the same
 > build runs locally via [`scripts/publish-multiarch.sh`](./scripts/publish-multiarch.sh). A merge to the
@@ -90,3 +97,20 @@ npm run lint      # prettier --check .   (npm run format to fix)
 Every PR into `main` or `dev` runs the CI gate ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)):
 `npm ci` → lint → compile (`node --check` on each `.mjs`) → test. `main` is the public release line;
 `dev` is the development line (rolling `:dev` image).
+
+T8400/T8410 live feeds use a named raw H.264 ffmpeg input to avoid format-probe misidentification. Video remains copied with wall-clock timestamps (`#async`); other models retain automatic input detection. This does not transcode H.265 feeds.
+
+## NVR Full-HD output
+
+With an SDK route that advertises `camera.outputResolutions()`, each optical view also
+contains `outputs` descriptors for supported alternate output sizes. Full HD uses
+`outputResolution=1080p` on the HTTP stream/snapshot request and on the WebSocket
+`stream.start` request. Each alternate has a distinct go2rtc ID ending in
+`_output_1080p`; existing default IDs and URLs are preserved.
+
+This requests NVR output geometry through the SDK. It neither changes recording
+quality nor promises a separately identified physical-camera substream. Older SDK
+routes advertise no alternatives and reject an explicit unsupported request.
+Stored snapshots can retain an earlier image; the output-size choice applies when
+a live pull is opened. Concurrent default and Full-HD viewers can require separate
+NVR calls and remain subject to its media-call capacity.

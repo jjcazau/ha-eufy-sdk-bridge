@@ -5,6 +5,9 @@
 import { WebSocketServer } from "ws";
 import { listLightEffects } from "@mega-yfue/eufy-sdk";
 import { SOLIX_CONTROLS, SOLIX_DISABLED } from "./solix.mjs";
+import { redactSecrets } from "./redact.mjs";
+import { cameraViews, cameraView, validView } from "./camera-views.mjs";
+import { takeScreenshot } from "./screenshot.mjs";
 
 // Commands that require an authenticated eufy session — gated in one place before dispatch. (auth.* and
 // solix.* run before this gate, so a client can drive 2FA/captcha and Solix while eufy is still pending.)
@@ -16,6 +19,7 @@ const AUTHED_COMMANDS = new Set([
   "device.action",
   "device.reboot",
   "event.refresh",
+  "screen.take",
   "light.effects",
   "config.get",
   "config.set",
@@ -28,11 +32,33 @@ export function createWsServer(ctx, httpServer) {
   const { flags, clients } = ctx.state;
 
   const send = (ws, obj) => {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+    if (ws.readyState === ws.OPEN) ws.send(redactSecrets(JSON.stringify(obj)));
   };
   const broadcast = (obj) => {
-    const s = JSON.stringify(obj);
+    const s = redactSecrets(JSON.stringify(obj));
     for (const ws of clients) if (ws.readyState === ws.OPEN) ws.send(s);
+  };
+
+  // The client behind a /stream that is live for this camera, or null when none is (or its login failed).
+  const liveClientFor = async (sn) => {
+    const lease = ctx.state.activeStreams?.get(sn)?.lease;
+    if (!lease) return null;
+    try {
+      return await lease;
+    } catch {
+      return null; // that session failed meanwhile: the control client takes the command
+    }
+  };
+
+  // The device as seen through the session of a /stream that is live for it, or null when none is.
+  const liveDeviceFor = async (sn) => {
+    const live = await liveClientFor(sn);
+    if (!live) return null;
+    try {
+      return await live.getDevice(sn);
+    } catch {
+      return null; // that session failed meanwhile: the control client takes the command
+    }
   };
 
   // The smart-light effect gallery is account-wide and costs several HTTP round-trips to enumerate,
@@ -44,7 +70,7 @@ export function createWsServer(ctx, httpServer) {
     clients.add(ws);
     // On connect, tell the client the schema AND the current auth state, so a frontend knows immediately
     // whether it must drive a 2FA/captcha step before anything else works.
-    send(ws, { event: "hello", schemaVersion: SCHEMA_VERSION, auth: ctx.authStatus() });
+    send(ws, { event: "hello", schemaVersion: SCHEMA_VERSION, bridgeId: ctx.bridgeId, auth: ctx.authStatus() });
     ws.on("close", () => clients.delete(ws));
     ws.on("message", (raw) => handleMessage(ws, raw).catch((e) => console.error("[bridge] ws:", e)));
   });
@@ -91,7 +117,7 @@ export function createWsServer(ctx, httpServer) {
       switch (cmd) {
         // ── auth ──
         case "auth.status":
-          return reply({ auth: ctx.authStatus() });
+          return reply({ auth: ctx.authStatus(), bridgeId: ctx.bridgeId });
         case "auth.submit": {
           // A 2FA code (`code`) or a captcha answer (`captcha`). The pending id/token is held in the SDK.
           if (msg.captcha != null) await ctx.applyLogin(await eufy.solveCaptcha(String(msg.captcha)));
@@ -122,17 +148,30 @@ export function createWsServer(ctx, httpServer) {
           return reply({ device: await ctx.describeDevice(msg.sn) });
         case "device.properties": {
           const dev = await eufy.getDevice(msg.sn);
-          return reply({ sn: msg.sn, properties: ctx.propertySpecs(dev) });
+          return reply({
+            sn: msg.sn,
+            properties: ctx.propertySpecs(dev),
+            decodedProperties: ctx.decodedProperties(dev),
+          });
         }
         case "device.set": {
           const t0 = Date.now();
-          dbg(`device.set → setProperty sn=${msg.sn} name=${msg.name} value=${JSON.stringify(msg.value)}`);
+          // A write to a camera that is streaming goes through the stream's own P2P session, as a PTZ command
+          // does (see device.action): that session is connected and has the camera awake, while the control
+          // client's session to a battery camera has usually dropped or the camera slept. Some properties are
+          // also tied to the streaming session itself — a camera's spotlight lights for the client that streams.
+          const liveClient = await liveClientFor(msg.sn);
+          const live = typeof liveClient?.setProperty === "function" ? liveClient : null;
+          const via = live ? " via the live stream's session" : "";
+          dbg(`device.set → setProperty sn=${msg.sn} name=${msg.name} value=${JSON.stringify(msg.value)}${via}`);
+          ctx.armingConfirm?.sending(msg.sn, msg.name, msg.value);
           try {
-            await eufy.setProperty(msg.sn, msg.name, msg.value);
-            dbg(`device.set OK sn=${msg.sn} name=${msg.name} (${Date.now() - t0}ms)`);
+            await (live ?? eufy).setProperty(msg.sn, msg.name, msg.value);
+            dbg(`device.set OK sn=${msg.sn} name=${msg.name} (${Date.now() - t0}ms)${via}`);
           } catch (e) {
+            ctx.armingConfirm?.failed(msg.sn, msg.name);
             console.error(
-              `[bridge] device.set FAILED sn=${msg.sn} name=${msg.name} (${Date.now() - t0}ms): ${e?.name ?? "Error"}: ${e?.message ?? e}`,
+              `[bridge] device.set FAILED sn=${msg.sn} name=${msg.name} (${Date.now() - t0}ms)${via}: ${e?.name ?? "Error"}: ${e?.message ?? e}`,
             );
             throw e; // outer catch surfaces it to the frontend (+ triggers session recovery if kicked)
           }
@@ -147,18 +186,44 @@ export function createWsServer(ctx, httpServer) {
           const args = Array.isArray(msg.args) ? msg.args : [];
           const dev = await eufy.getDevice(msg.sn);
           // Capability surfaces that expose actions. Add more accessors here as needed.
-          const surfaces = [dev.smartLight?.(), dev.camera?.(), dev.lock?.(), dev.siren?.()].filter(Boolean);
-          const surface = surfaces.find((s) => typeof s?.[action] === "function");
-          if (!surface) return fail(`no action '${action}' on ${msg.sn}`);
+          const ptz = dev.ptz?.();
+          const surfaces = [
+            dev.smartLight?.(),
+            dev.camera?.(),
+            dev.lock?.(),
+            dev.siren?.(),
+            ptz,
+            dev.smartDrop?.(),
+          ].filter(Boolean);
+          // A dotted action walks a sub-API namespace: `preset.goto` is `ptz().preset().goto(id)`.
+          // Every segment before the leaf ANSWERS — it hands back the namespace without acting — so it
+          // takes no arguments; only the leaf is called with `args`.
+          const path = action.split(".");
+          const leaf = path.pop();
+          let target = surfaces.find((s) => typeof s?.[path[0] ?? leaf] === "function");
+          // A PTZ command for a camera that is streaming goes through the stream's own P2P session, which is
+          // connected and has the camera awake. The control client keeps a session of its own, and on a
+          // battery camera over 4G that one has usually dropped (idle) or the camera slept: reconnecting
+          // takes ~30 s, past the caller's reply timeout, so the camera seemed not to turn at all.
+          let via = "";
+          if (target && target === ptz) {
+            const livePtz = (await liveDeviceFor(msg.sn))?.ptz?.();
+            if (typeof livePtz?.[path[0] ?? leaf] === "function") {
+              target = livePtz;
+              via = " via the live stream's session";
+            }
+          }
+          for (const seg of path) target = typeof target?.[seg] === "function" ? target[seg]() : undefined;
+          if (typeof target?.[leaf] !== "function") return fail(`no action '${action}' on ${msg.sn}`);
           const t0 = Date.now();
-          dbg(`device.action → ${action} sn=${msg.sn} args=${JSON.stringify(args)}`);
+          dbg(`device.action → ${action} sn=${msg.sn} args=${JSON.stringify(args)}${via}`);
           try {
-            const result = await surface[action](...args);
-            dbg(`device.action OK ${action} sn=${msg.sn} (${Date.now() - t0}ms)`);
+            const result = await target[leaf](...args);
+            dbg(`device.action OK ${action} sn=${msg.sn} (${Date.now() - t0}ms)${via}`);
             return reply({ result: result ?? null });
           } catch (e) {
             console.error(
-              `[bridge] device.action FAILED ${action} sn=${msg.sn} (${Date.now() - t0}ms): ${e?.name ?? "Error"}: ${e?.message ?? e}`,
+              `[bridge] device.action FAILED ${action} sn=${msg.sn} (${Date.now() - t0}ms)${via}: ${e?.name ?? "Error"}: ${e?.message ?? e}`,
             );
             throw e;
           }
@@ -173,6 +238,11 @@ export function createWsServer(ctx, httpServer) {
           // HA. Answers { changed } — true when a genuinely newer image landed.
           const changed = ctx.forceRefreshEventImage ? await ctx.forceRefreshEventImage(msg.sn) : false;
           return reply({ changed });
+        }
+        case "screen.take": {
+          // "Take screenshot" button: a fresh still from the camera (wakes a battery camera), kept as its
+          // last screen and announced with lastScreenUpdated. Answers { bytes }.
+          return reply(await takeScreenshot(ctx, msg.sn, msg.view === undefined ? 0 : msg.view));
         }
         case "light.effects": {
           // The smart-light effect gallery (id + display name) for HA's effect_list. Cached; pass
@@ -201,13 +271,26 @@ export function createWsServer(ctx, httpServer) {
           eufy.setPollInterval(ms);
           return reply({ pollMs: eufy.pollIntervalMs });
         }
-        case "stream.start":
+        case "stream.start": {
+          const view = msg.view === undefined ? 0 : msg.view;
+          const outputResolution = msg.outputResolution;
+          if (outputResolution !== undefined && outputResolution !== "1080p")
+            throw new RangeError("unsupported output resolution");
+          if (!validView(view)) throw new RangeError("view must be a non-negative safe integer");
+          if (msg.view !== undefined || outputResolution !== undefined) {
+            const camera = (await eufy.getDevice(msg.sn)).camera?.();
+            if (!camera || !cameraViews(camera).includes(view)) throw new RangeError("unsupported camera view");
+            if (outputResolution && !camera.outputResolutions?.().includes(outputResolution))
+              throw new RangeError("unsupported output resolution");
+          }
+          const source = cameraView(msg.sn, view, outputResolution);
           // Returns URLs; does NOT open the camera — the media connection does that.
           return reply({
-            path: `/stream/${msg.sn}`,
-            http: `http://${cfg.selfHost}:${cfg.port}/stream/${msg.sn}`,
-            rtsp: `rtsp://${cfg.selfHost}:8554/${msg.sn}`,
+            path: source.stream,
+            http: `http://${cfg.selfHost}:${cfg.port}${source.stream}`,
+            rtsp: `rtsp://${cfg.selfHost}:${cfg.go2rtcRtspPort}/${source.id}`,
           });
+        }
         case "stream.stop":
           return reply({}); // advisory; the media connection is the real signal
 

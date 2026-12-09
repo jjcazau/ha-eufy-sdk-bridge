@@ -2,10 +2,9 @@
 
 This is a test Home Assistant add-on for the `jjcazau/ha-eufy-sdk-bridge` fork.
 
-It preserves the upstream bridge behavior and adds:
+It tracks the upstream bridge (currently upstream 0.8.0 on eufy-sdk 0.6.0, including upstream's incoming
+camera audio, cold-start primers and its push-only realtime watchdog) and adds:
 
-- incoming camera audio through go2rtc, with bounded media probing so a fresh Live view can start without first placing a call;
-- native go2rtc video ingestion, preserving the first keyframe while a fresh camera session starts;
 - a lazy microphone backchannel on the main go2rtc stream (and a legacy `<serial>_2way` audio-only target);
 - viewing and talkback share the camera's SDK/P2P session so starting a call does not replace the live feed;
 - lazy Eufy SDK talkback, opened only when actual microphone audio is sent.
@@ -100,3 +99,10 @@ From app version 0.1.2, GitHub Actions publishes prebuilt amd64 and aarch64 app 
 source checks pass. Supervisor downloads the image instead of installing ffmpeg and npm dependencies
 on the Home Assistant host. Each image embeds the exact Git commit being published. The Dockerfile
 remains available for local/source builds.
+
+## Changes
+
+- **0.2.0** — Rebased onto upstream 0.8.0 / eufy-sdk 0.6.0. Fixes the "realtime stalled (poll idle 1800s)"
+  re-login loop every 30 minutes (upstream stopped treating quiet battery cameras as a dead connection)
+  and picks up upstream's event, event-image and live-audio fixes. Incoming camera audio now comes from
+  upstream's ADTS `/audio/<sn>` instead of this fork's PCM relay; talkback is unchanged.

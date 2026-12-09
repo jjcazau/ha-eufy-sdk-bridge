@@ -36,12 +36,12 @@ test("remote clients cannot upload microphone audio to the bridge", async () => 
   assert.equal(clientOpened, false);
 });
 
-test("microphone joins the viewer's client and hanging up keeps video alive", async () => {
+test("microphone uses the camera's shared client and hanging up never disconnects it", async () => {
   const state = createState();
   state.flags.ready = true;
-  const video = new PassThrough();
   const talk = new EventEmitter();
   const audio = new PassThrough();
+  audio.resume();
   let stops = 0;
   let disconnects = 0;
   talk.writable = () => audio;
@@ -49,12 +49,11 @@ test("microphone joins the viewer's client and hanging up keeps video alive", as
     stops++;
     talk.emit("stop");
   };
-  const camera = { openReadable: async () => video, talkback: async () => talk };
+  const camera = { talkback: async () => talk };
   const client = {
     getDevice: async () => ({ camera: () => camera }),
     disconnect: async () => {
       disconnects++;
-      video.destroy();
     },
   };
   const requests = [];
@@ -78,39 +77,22 @@ test("microphone joins the viewer's client and hanging up keeps video alive", as
   const server = http.createServer(handler).listen(0, "127.0.0.1");
   await once(server, "listening");
   const port = server.address().port;
-  let viewer;
   let mic;
   try {
-    viewer = http.get(`http://127.0.0.1:${port}/stream/CAM1`);
-    const responsePromise = once(viewer, "response");
-    // Flush a frame only once the handler has attached the viewer.
-    while (!state.streaming.has("CAM1")) await new Promise((r) => setImmediate(r));
-    video.write("before call");
-    const [response] = await responsePromise;
-    response.resume();
     mic = http.request(`http://127.0.0.1:${port}/talkback/CAM1`, { method: "POST" });
     const micResponse = once(mic, "response");
     mic.write(Buffer.alloc(160, 0xd5));
     const [ack] = await micResponse;
     assert.equal(ack.statusCode, 200, "microphone must join through the bridge, rather than a second SDK process");
     ack.resume();
-    assert.deepEqual(requests, ["CAM1", "CAM1"]);
-    assert.equal(disconnects, 0);
-    const during = once(response, "data");
-    video.write("during call");
-    assert.equal((await during)[0].toString(), "during call");
+    assert.deepEqual(requests, ["CAM1"], "talkback opens on the camera's shared stream client");
     const ended = once(ack, "end");
     mic.end();
     await ended;
     assert.equal(stops, 1);
-    assert.equal(disconnects, 0, "hang-up must not disconnect the shared viewer client");
-    const after = once(response, "data");
-    video.write("after call");
-    assert.equal((await after)[0].toString(), "after call");
+    assert.equal(disconnects, 0, "hang-up must not disconnect the shared camera client");
   } finally {
-    viewer?.destroy();
     mic?.destroy();
-    video.destroy();
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
